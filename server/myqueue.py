@@ -140,6 +140,7 @@ async def wait_in_queue(task: QueueElement | BatchQueueElement, notify: NotifyTy
                     error_msg = "Translation service is starting up, please wait a moment and try again."
                 else:
                     error_msg = f"Translation failed: {str(e)}"
+                    print(error_msg)
 
                 if notify:
                     notify(2, error_msg.encode('utf-8'))

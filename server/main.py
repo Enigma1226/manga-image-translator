@@ -18,12 +18,19 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 
 from manga_translator import Config
+from manga_translator.config import Translator, Direction, Alignment
 from server.instance import ExecutorInstance, executor_instances
 from server.myqueue import task_queue
 from server.request_extraction import get_ctx, while_streaming, TranslateRequest, BatchTranslateRequest, get_batch_ctx
 from server.to_json import to_translation, TranslationResponse
 
 app = FastAPI()
+
+@app.middleware("http")
+async def strip_double_slashes(request: Request, call_next):
+    if "//" in request.scope["path"]:
+        request.scope["path"] = request.scope["path"].replace("//", "/")
+    return await call_next(request)
 nonce = None
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -47,6 +54,7 @@ async def register_instance(instance: ExecutorInstance, req: Request, req_nonce:
     if req_nonce != nonce:
         raise HTTPException(401, detail="Invalid nonce")
     instance.ip = req.client.host
+    instance.nonce = req_nonce
     executor_instances.register(instance)
 
 def transform_to_image(ctx):
@@ -67,6 +75,88 @@ def transform_to_json(ctx):
 
 def transform_to_bytes(ctx):
     return to_translation(ctx).to_bytes()
+
+@app.post("/translate")
+async def translate_imagetrans(req: Request):
+    import base64
+    import json as _json
+
+    content_type = req.headers.get("content-type", "").lower()
+    img_data = None
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await req.form()
+        print(f"[ImageTrans] form keys: {list(form.keys())}")
+        for key in ("image", "file", "img", "src", "base64"):
+            if key in form:
+                val = form[key]
+                img_data = await val.read() if hasattr(val, "read") else val
+                break
+        if img_data is None:
+            for val in form.values():
+                if hasattr(val, "read"):
+                    img_data = await val.read()
+                    break
+        if img_data is None:
+            raise HTTPException(400, detail=f"No image found in form. Keys: {list(form.keys())}")
+    else:
+        raw = await req.body()
+        if raw.lstrip().startswith(b"{"):
+            body = _json.loads(raw)
+            print(f"[ImageTrans] json keys: {list(body.keys())}")
+            for key in ("image", "img", "file", "src", "base64"):
+                if key in body and body[key]:
+                    img_data = body[key]
+                    break
+            if img_data is None:
+                raise HTTPException(400, detail=f"No image found in JSON. Keys: {list(body.keys())}")
+        else:
+            print(f"[ImageTrans] raw body len: {len(raw)}, content-type: {content_type}")
+            img_data = raw
+
+    if isinstance(img_data, str) and not img_data.startswith(("http://", "https://")):
+        if "," in img_data:
+            img_data = img_data.split(",", 1)[1]
+        img_data = base64.b64decode(img_data)
+
+    conf = Config()
+    conf.translator.translator = Translator.m2m100
+    conf.translator.target_lang = "IND"
+    conf.render.direction = Direction.h
+    conf.render.alignment = Alignment.center
+    ctx = await get_ctx(req, conf, img_data)
+
+    img_b64 = ""
+    if ctx.result is not None:
+        img_byte_arr = io.BytesIO()
+        ctx.result.save(img_byte_arr, format="PNG")
+        img_b64 = base64.b64encode(img_byte_arr.getvalue()).decode("utf-8")
+
+    boxes = []
+    for blk in (getattr(ctx, "text_regions", None) or []):
+        minX, minY, maxX, maxY = [int(v) for v in blk.xyxy]
+        boxes.append({
+            "text": getattr(blk, "text_raw", None) or getattr(blk, "text", ""),
+            "target": getattr(blk, "translation", "") or "",
+            "geometry": {
+                "X": minX,
+                "Y": minY,
+                "Width": max(0, maxX - minX),
+                "Height": max(0, maxY - minY),
+                "width": max(0, maxX - minX),
+                "height": max(0, maxY - minY),
+            },
+            "box": [minX, minY, maxX, maxY],
+        })
+
+    return {
+        "success": True,
+        "img": img_b64,
+        "imgMap": {
+            "boxes": boxes,
+        },
+        "boxes": boxes,
+    }
 
 @app.post("/translate/json", response_model=TranslationResponse, tags=["api", "json"],response_description="json strucure inspired by the ichigo translator extension")
 async def json(req: Request, data: TranslateRequest):
@@ -267,7 +357,7 @@ def start_translator_client_proc(host: str, port: int, nonce: str, params: Names
     base_path = os.path.dirname(os.path.abspath(__file__))
     parent = os.path.dirname(base_path)
     proc = subprocess.Popen(cmds, cwd=parent)
-    executor_instances.register(ExecutorInstance(ip=host, port=port))
+    executor_instances.register(ExecutorInstance(ip=host, port=port, nonce=nonce))
 
     def handle_exit_signals(signal, frame):
         proc.terminate()
