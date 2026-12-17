@@ -15,7 +15,7 @@ from ..utils import (
 )
 
 logger = get_logger('render')
-DEFAULT_FONTS = {'CHS': 'msyh.ttc', 'ENG': 'anime_ace_3.ttf'}
+DEFAULT_FONTS = {'CHS': 'msyh.ttc', 'ENG': 'anime_ace_3.ttf', 'IND': 'anime_ace_3.ttf'}
 
 
 def parse_font_paths(path: str, default: List[str] = None) -> List[str]:

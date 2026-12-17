@@ -150,6 +150,8 @@ class MangaShare:
                 result_bytes = pickle.dumps(result)
                 return Response(content=result_bytes, media_type="application/octet-stream")
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 self.lock.release()
                 raise HTTPException(status_code=500, detail=str(e))
 
