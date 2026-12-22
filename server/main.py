@@ -162,14 +162,21 @@ async def translate_imagetrans(req: Request):
         return safe_response(img_data)
 
     conf = Config()
-    conf.translator.translator = Translator.gemini
+    conf.translator.translator = Translator.groq
     conf.translator.target_lang = "IND"
     conf.ocr.ocr = Ocr.ocr48px
-    conf.detector.detection_size = 2048
+    conf.detector.detection_size = 1280
+    conf.detector.box_threshold = 0.4
+    conf.detector.text_threshold = 0.4
+    conf.detector.unclip_ratio = 2.5
     conf.render.font_color = "000000"
     conf.render.disable_font_border = False
     conf.render.direction = Direction.h
     conf.render.alignment = Alignment.center
+    conf.render.font_size_offset = -2
+    conf.render.font_size_minimum = 14
+
+
     async with imagetrans_translate_lock:
         for attempt in range(IMAGETRANS_MAX_RETRIES + 1):
             try:

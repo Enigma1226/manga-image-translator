@@ -1,13 +1,13 @@
 import re
 import inspect
+import os
 from google import genai
 from google.genai import types
-import httpx
 
 import asyncio
 from typing import List
-from .common import MissingAPIKeyException, InvalidServerResponse, VALID_LANGUAGES
-from .keys import GEMINI_API_KEY, GEMINI_MODEL
+from .common import MissingAPIKeyException, VALID_LANGUAGES
+from .keys import GEMINI_API_KEY
 from .common_gpt import CommonGPTTranslator, _CommonGPTTranslator_JSON
 from .google import GoogleTranslator
 
@@ -19,9 +19,12 @@ from colorama import init as initColorama
 BOLD='\033[1m' # Bold text
 NRML='\033[0m' # Revert to Normal formatting
 
-_GEMINI_FALLBACK_MODEL = 'gemini-2.0-flash'
-_GEMINI_REQUEST_TIMEOUT = 90.0
+_GEMINI_REQUEST_TIMEOUT = 2.5
 _GEMINI_RATE_LIMIT_RETRIES = 2
+_GEMINI_FAST_MODELS = [
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+]
 
 
 class _GeminiRequestError(Exception):
@@ -100,8 +103,8 @@ class GeminiTranslator(CommonGPTTranslator):
     def __init__(self):
         # ConfigGPT 的初始化
         # ConfigGPT initialization 
-        self.model = GEMINI_MODEL
-        _CONFIG_KEY = 'gemini.' + GEMINI_MODEL
+        self.model = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest")
+        _CONFIG_KEY = 'gemini.' + self.model
         CommonGPTTranslator.__init__(self, config_key=_CONFIG_KEY)
 
         # Initialize colorama for ANSI encoding support
@@ -125,87 +128,10 @@ class GeminiTranslator(CommonGPTTranslator):
         self.client = genai.Client(
             api_key=GEMINI_API_KEY,
             http_options={
+                'timeout': int(_GEMINI_REQUEST_TIMEOUT * 1000),
                 'retry_options': {'attempts': 1},
-                'async_client_args': {
-                    'transport': httpx.AsyncHTTPTransport(local_address='0.0.0.0'),
-                },
             },
         )
-
-        try:
-            model_list=list(self.client.models.list())
-        except genai.errors.APIError as genai_err:
-            raise InvalidServerResponse(
-                        'GEMINI_API_KEY was found, but the API failed to connect.\n.' +
-                        f'The following error was caught:\n{genai_err}'
-                    )
-        except Exception as e:
-            self.logger.error(
-                        'GEMINI_API_KEY was found, but an unknown error was encountered during initial setup.\n.' +
-                        f'The following error was caught:\n{e}'
-                    )
-            raise e
-
-        '''
-        Start Section:
-            Validate `GEMINI_MODEL` specification and determine supported capabilities.
-        '''
-        model_names = [aModel.name.lstrip('models/') for aModel in model_list]
-        if self.model not in model_names:
-            if _GEMINI_FALLBACK_MODEL not in model_names:
-                self.logger.error(
-                    f"Model '{self.model}' and fallback model "
-                    f"'{_GEMINI_FALLBACK_MODEL}' were not found in the model list."
-                )
-                raise InvalidServerResponse(
-                    f"Neither Gemini model '{self.model}' nor fallback model "
-                    f"'{_GEMINI_FALLBACK_MODEL}' is available."
-                )
-            self.logger.warning(
-                f"Model '{self.model}' was not found; falling back to "
-                f"'{_GEMINI_FALLBACK_MODEL}'."
-            )
-            self.model = _GEMINI_FALLBACK_MODEL
-        
-        # Use index of model name to get full model info
-        model_info = model_list[model_names.index(self.model)]
-        
-
-        
-        def canCache(model_list, model_info) -> bool:
-            """
-            Checks if the selected model is capable of using context caching.
-            Made into a function purely to help with code readability.
-            """
-            # List of models that support content caching:
-            canCacheModels=[m.name.lstrip('models/')
-                            for m in model_list
-                                if 'createCachedContent' in (m.supported_actions or [])
-                        ]
-            
-            # If the model supports Context Caching: Enable
-            # Else: Inform the user, list supported models
-            if 'createCachedContent' in (model_info.supported_actions or []):
-                return True
-            else:
-                MSG= "ALERT:\n" + \
-                    f"Model '{self.model}' does not support Context Caching.\n" + \
-                    "Context Caching allows you reduce token usage by storing " + \
-                    "and reusing `System Prompt` and `Chat Samples`, " + \
-                    "rather than re-sending it each time.\n\n" + \
-                    "If you wish to use this feature, " + \
-                    "set the GEMINI_MODEL key to one of the following values:\n\n" + \
-                    '\n'.join(canCacheModels) + '\n\n' + \
-                    "Note that the model name must be set to the precise version-name listed.\n" + \
-                    "\te.g. 'gemini-1.5-flash-001' rather than 'gemini-1.5-flash'\n"
-                self.logger.warning(MSG)
-
-        self._canUseCache = canCache(model_list, model_info)
-
-        
-        self._MAX_TOKENS = model_info.output_token_limit
-        self._MAX_TOKENS_IN = self._MAX_TOKENS // 2
-
 
         ''''
             Set all `safety_settings` to 'Block None'
@@ -478,86 +404,46 @@ class GeminiTranslator(CommonGPTTranslator):
                                 for aKey, aVal in vals.items()
                             )
 
-    async def _generate_content(self, **kwargs):
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _GEMINI_REQUEST_TIMEOUT
+    async def _generate_content(self, prompt: str):
+        config = types.GenerateContentConfig(
+            temperature=0.3,
+            safety_settings=self.safety_settings,
+        )
+        last_error = None
 
-        for attempt in range(_GEMINI_RATE_LIMIT_RETRIES + 1):
-            timeout = deadline - loop.time()
-            if timeout <= 0:
-                raise asyncio.TimeoutError(
-                    f'Gemini request exceeded {_GEMINI_REQUEST_TIMEOUT} seconds.'
-                )
-
+        for model_name in _GEMINI_FAST_MODELS:
             try:
                 return await asyncio.wait_for(
-                    self.client.aio.models.generate_content(**kwargs),
-                    timeout=timeout,
+                    asyncio.to_thread(
+                        self.client.models.generate_content,
+                        model=model_name,
+                        contents=prompt,
+                        config=config,
+                    ),
+                    timeout=_GEMINI_REQUEST_TIMEOUT,
                 )
-            except asyncio.TimeoutError:
-                self.logger.error(
-                    f'Gemini request timed out after {_GEMINI_REQUEST_TIMEOUT} seconds.'
-                )
-                raise
-            except genai.errors.APIError as error:
-                if error.code != 429 or attempt >= _GEMINI_RATE_LIMIT_RETRIES:
-                    self.logger.error(f'Gemini request failed: {error}')
-                    raise
+            except asyncio.TimeoutError as error:
+                last_error = error
                 self.logger.warning(
-                    f'Gemini rate limit received; retrying '
-                    f'({attempt + 1}/{_GEMINI_RATE_LIMIT_RETRIES}).'
+                    f'Gemini request timed out after {_GEMINI_REQUEST_TIMEOUT:.1f} '
+                    f'seconds for {model_name}; trying the next fast model.'
                 )
             except Exception as error:
-                self.logger.error(f'Gemini request failed: {error}')
-                raise _GeminiRequestError(
-                    f'Gemini generate_content failed: {error}'
-                ) from error
+                last_error = error
+                self.logger.warning(
+                    f'Gemini request failed for {model_name}: {error}; '
+                    'trying the next fast model.'
+                )
+
+        if isinstance(last_error, asyncio.TimeoutError):
+            raise last_error
+        raise _GeminiRequestError(
+            f'All fast Gemini models failed; last error: {last_error}'
+        ) from last_error
 
     async def _request_translation(self, to_lang: str, prompt: str) -> str:
-        config_kwargs = {
-                            'safety_settings': self.safety_settings,
-                            'top_p': self.top_p,
-                            'temperature': self.temperature,
-                        }
-        
-        messages=[]
-
-        # Store values to be printed to logger
-        loggerVals={}
-        if self.useCache:
-            config_kwargs['cached_content'] = self.templateCache.name
-            
-            loggerVals = self.cachedVals.copy()
-        else:
-            config_kwargs['system_instruction'] = self.chat_system_template.format(to_lang=to_lang)
-            loggerVals = {'System Prompt': config_kwargs['system_instruction']}
-
-            # 如果需要先给出示例对话
-            # Add chat samples if available
-            lang_chat_samples = self.get_chat_sample(to_lang)
-            if lang_chat_samples:
-                messages=[
-                    types.Content(role='user',  parts=[types.Part.from_text(text=lang_chat_samples[0])]),
-                    types.Content(role='model', parts=[types.Part.from_text(text=lang_chat_samples[1])])
-                ]
-
-                loggerVals['Sample: User'] = lang_chat_samples[0],
-                loggerVals['Sample: Model'] = lang_chat_samples[1]
-
-
-        messages.append(types.Content(role='user',  parts=[types.Part.from_text(text=prompt)]))
-        loggerVals['Input'] = prompt
-
-        self.logger.debug(  '-- GPT Prompt --\n' +
-                            self.formatLog(loggerVals) +
-                            '\n------------'
-                        )
-
-        response = await self._generate_content(
-            model=self.model,
-            contents=messages,
-            config=types.GenerateContentConfig(**config_kwargs),
-        )
+        self.logger.debug(f'-- GPT Input --\n{prompt}\n------------')
+        response = await self._generate_content(prompt)
 
         try:
             if not hasattr(response, 'usage_metadata'):
@@ -617,49 +503,8 @@ class _GeminiTranslator_json (_CommonGPTTranslator_JSON):
                                                                     )
 
     async def _request_translation(self, to_lang: str, prompt: str) -> str:
-        config_kwargs = {
-                            'safety_settings': self.translator.safety_settings,
-                            'response_mime_type': 'application/json',
-                            'response_schema': self.TranslationList,
-                            'top_p': self.translator.top_p,
-                            'temperature': self.translator.temperature,
-                    }
-
-        messages=[]
-
-        # Store values to be printed to logger
-        loggerVals={}
-        if self.translator.useCache:
-            config_kwargs['cached_content'] = self.templateCache.name
-            loggerVals = self.cachedVals
-        else:
-            config_kwargs['system_instruction'] = self.translator.chat_system_template.format(to_lang=to_lang)
-            loggerVals={'System Prompt': config_kwargs['system_instruction']}
-
-            lang_JSON_samples = self.translator.get_json_sample(to_lang)
-            if lang_JSON_samples:
-                messages=[
-                    types.Content(role='user',  parts=[types.Part.from_text(text=lang_JSON_samples[0].model_dump_json())]),
-                    types.Content(role='model', parts=[types.Part.from_text(text=lang_JSON_samples[1].model_dump_json())]),
-                ]
-
-            loggerVals['Sample: User'] = lang_JSON_samples[0].model_dump_json(),
-            loggerVals['Sample: Model'] = lang_JSON_samples[1].model_dump_json()
-
-
-        messages.append(types.Content(role='user',  parts=[types.Part.from_text(text=prompt)]))
-        
-        loggerVals['Input'] = self.ppJSON(prompt)
-        self.logger.debug(  '-- GPT Prompt --\n' +
-                            self.translator.formatLog(loggerVals) +
-                            '\n------------'
-                        )
-        
-        response = await self.translator._generate_content(
-            model=self.translator.model,
-            contents=messages,
-            config=types.GenerateContentConfig(**config_kwargs),
-        )
+        self.logger.debug(f'-- GPT Input --\n{self.ppJSON(prompt)}\n------------')
+        response = await self.translator._generate_content(prompt)
 
         try:
             if not hasattr(response, 'usage_metadata'):

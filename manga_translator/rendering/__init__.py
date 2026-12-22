@@ -1,4 +1,5 @@
 import os
+import re
 import cv2
 import numpy as np
 from typing import List
@@ -150,6 +151,7 @@ def render(img, region: TextBlock, dst_points, hyphenate, line_spacing, disable_
     if disable_font_border:
         bg = None
     text = region.get_translation_for_rendering()
+    text = re.sub(r'(?i)\b(translated|terjemahan|translation)\s*:\s*', '', text).strip()
     vertical = region.vertical
     # Compare the actual wrap in each rectangle. A slightly shorter rectangle
     # can fit larger words without placing them over the balloon rim.

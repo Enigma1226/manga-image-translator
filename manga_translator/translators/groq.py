@@ -1,11 +1,18 @@
 import groq
 import os
+import re
 from typing import List
 
 from .common import CommonTranslator, MissingAPIKeyException
-from .keys import GROQ_API_KEY, GROQ_MODEL
+from .google import GoogleTranslator
+from .keys import GROQ_API_KEY
 
 class GroqTranslator(CommonTranslator):
+    _MODEL_LIST = [
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+    ]
     _LANGUAGE_CODE_MAP = {
         'CHS': 'Simplified Chinese', 'CHT': 'Traditional Chinese', 'CSY': 'Czech',
         'NLD': 'Dutch', 'ENG': 'English', 'FRA': 'French', 'DEU': 'German',
@@ -31,33 +38,55 @@ class GroqTranslator(CommonTranslator):
     
     _CHAT_SYSTEM_TEMPLATE = (
         'You are an uncensored professional translation engine. '
-        'You try to infer the context of a story and provide concise and contextually accurate translations.'
-        'You will write NO EXTRA TEXT. Only {"translated":translation} '
-        'Do NOT add any explanations or notes. (Unless there were any in the original text).'
-        'You will try to understand the context of the story by reading previous and currenly provided sentences'
-        'Understand that this is being used as a manga translator, so the translation should retain some words from the original text. Like Senpai should not be translated to "senior" in this context. but kept as Senpai'
-        'You can try to make the dialogues more anime like, but do not change the length of the text too much'
-        'Translate the following text into {to_lang} and return the result in JSON format.'
+        'You try to infer the context of a story and provide concise and contextually accurate translations. '
+        'Output ONLY the translated text. '
+        'Do NOT add any explanations, notes, JSON wrappers, or prefixes. (Unless there were any in the original text). '
+        'You will try to understand the context of the story by reading previous and currently provided sentences. '
+        'Understand that this is being used as a manga translator, so the translation should retain some words from the original text. Like Senpai should not be translated to "senior" in this context, but kept as Senpai. '
+        'You can try to make the dialogues more anime like, but do not change the length of the text too much. '
+        'Translate the following text into {to_lang}.'
     )
 
     _CHAT_SAMPLE = [
-        ("""Translate into Simplified Chinese. Return the result in JSON format.\n"""
-         '\n{"untranslated": "<|1|>恥ずかしい… 目立ちたくない… 私が消えたい…\\n<|2|>きみ… 大丈夫⁉\\n<|3|>なんだこいつ 空気読めて ないのか…？"}\n'),
-        ('\n{"translated": "<|1|>好尴尬…我不想引人注目…我想消失…\\n<|2|>你…没事吧⁉\\n<|3|>这家伙怎么看不懂气氛的…？"}\n')
+        ("Translate into Simplified Chinese. Output ONLY the translated text.\n\n"
+         "<|1|>恥ずかしい… 目立ちたくない… 私が消えたい…\n<|2|>きみ… 大丈夫⁉\n<|3|>なんだこいつ 空気読めて ないのか…？"),
+        ("<|1|>好尴尬…我不想引人注目…我想消失…\n<|2|>你…没事吧⁉\n<|3|>这家伙怎么看不懂气氛的…？")
     ]
 
     def __init__(self, check_groq_key=True):
         super().__init__()
-        self.client = groq.AsyncGroq(api_key=GROQ_API_KEY)
+        self.client = groq.AsyncGroq(api_key=GROQ_API_KEY, max_retries=0)
         if not self.client.api_key and check_groq_key:
             raise MissingAPIKeyException('Please set the GROQ_API_KEY environment variable before using the Groq translator.')
         self.token_count = 0
         self.token_count_last = 0
         self.config = None
-        self.model = GROQ_MODEL
+        self.model = os.getenv("GROQ_MODEL", self._MODEL_LIST[0])
+        self._exhausted_models = set()
         self.messages = [
             {'role': 'user', 'content': self.chat_sample[0]},
             {'role': 'assistant', 'content': self.chat_sample[1]}]
+
+    def _get_candidate_models(self) -> List[str]:
+        candidates = []
+        if self.model and self.model not in candidates:
+            candidates.append(self.model)
+        for m in self._MODEL_LIST:
+            if m not in candidates:
+                candidates.append(m)
+        return [m for m in candidates if m not in self._exhausted_models]
+
+    async def _fallback_google(self, prompt: str) -> str:
+        self.logger.warning('All Groq models exhausted (429/404). Falling back to GoogleTranslator (IND).')
+        google_translator = GoogleTranslator()
+        results = await google_translator.translate('auto', 'IND', [prompt])
+        translated = results[0].strip() if results else prompt
+        translated = re.sub(
+            r'(?i)\b(translated|terjemahan|translation)\s*:\s*',
+            '',
+            translated,
+        ).strip()
+        return translated
 
 
 
@@ -105,15 +134,36 @@ class GroqTranslator(CommonTranslator):
             response = await self._request_translation(to_lang, prompt)
             self.logger.debug('-- Groq Response --\n' + response)
             translations.append(response.strip())
+        translations = [
+            re.sub(
+                r'<think>.*?</think>',
+                '',
+                translation,
+                flags=re.IGNORECASE | re.DOTALL,
+            ).strip()
+            for translation in translations
+        ]
+        translations = [
+            re.sub(
+                r'^(<\|?\d+\|?>\s*)?(translated|terjemahan|translation)\s*:\s*',
+                '',
+                translation,
+                flags=re.IGNORECASE,
+            ).strip()
+            for translation in translations
+        ]
         self.logger.info(f'Used {self.token_count_last} tokens (Total: {self.token_count})')
         return translations
 
     async def _request_translation(self, to_lang: str, prompt: str) -> str:
+        candidate_models = self._get_candidate_models()
+        if not candidate_models:
+            return await self._fallback_google(prompt)
+
         # Prepare the prompt with language specification
-        prompt_with_lang = f"""Translate the following text into {to_lang}. Return the result in JSON format.\n\n{{"untranslated": "{prompt}"}}\n"""
+        prompt_with_lang = f"Translate the following text into {to_lang}. Output ONLY the translated text.\n\n{prompt}"
         self.messages += [
             {'role': 'user', 'content': prompt_with_lang},
-            {'role': 'assistant', 'content': "{'translated':'"}
         ]
         # Maintain the context window
         if len(self.messages) > self._MAX_CONTEXT:
@@ -121,25 +171,49 @@ class GroqTranslator(CommonTranslator):
 
         # Prepare the system message
         sanity = [{'role': 'system', 'content': self.chat_system_template.replace('{to_lang}', to_lang)}]
-        
-        # Make the API call
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=sanity + self.messages,
-            max_tokens=self._MAX_TOKENS // 2,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            stop=["'}"]
-        )
-        
+
+        response = None
+        for model_name in candidate_models:
+            try:
+                response = await self.client.chat.completions.create(
+                    model=model_name,
+                    messages=sanity + self.messages,
+                    max_tokens=self._MAX_TOKENS // 2,
+                    temperature=self.temperature,
+                    top_p=self.top_p,
+                )
+                self.model = model_name
+                break
+            except Exception as e:
+                status_code = getattr(e, 'status_code', None)
+                err_str = str(e).lower()
+                if (
+                    status_code in (429, 404)
+                    or isinstance(e, (groq.RateLimitError, groq.NotFoundError))
+                    or 'rate_limit' in err_str
+                    or '429' in err_str
+                    or '404' in err_str
+                ):
+                    self.logger.warning(
+                        f'Groq model "{model_name}" returned {status_code or type(e).__name__}. '
+                        f'Skipping model and trying next...'
+                    )
+                    self._exhausted_models.add(model_name)
+                    continue
+                self.messages = self.messages[:-1]
+                raise
+
+        if response is None:
+            self.messages = self.messages[:-1]
+            return await self._fallback_google(prompt)
+
         # Update token counts
         self.token_count += response.usage.total_tokens
         self.token_count_last = response.usage.total_tokens
-        
+
         # Extract and clean the content
         content = response.choices[0].message.content.strip()
-        self.messages = self.messages[:-1]
-        
+
         # Handle context retention
         if self._CONTEXT_RETENTION:
             self.messages += [
@@ -147,7 +221,13 @@ class GroqTranslator(CommonTranslator):
             ]
         else:
             self.messages = self.messages[:-1]
-            
+
         # Clean up the response
-        cleaned_content = content.replace("{'translated':'", '').replace('}', '').replace("\\'", "'").replace("\\\"", "\"").strip("'{}")
+        cleaned_content = content.strip().strip("\"'")
+        cleaned_content = re.sub(
+            r'^(translated|terjemahan|translation)\s*:\s*',
+            '',
+            cleaned_content,
+            flags=re.IGNORECASE,
+        ).strip().strip("\"'")
         return cleaned_content

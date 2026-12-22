@@ -1,8 +1,8 @@
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
-import httpx
 from google import genai
 
 from manga_translator.translators import gemini
@@ -26,44 +26,46 @@ class FakeLogger:
 def make_translator(generate_content):
     translator = object.__new__(gemini.GeminiTranslator)
     translator.client = SimpleNamespace(
-        aio=SimpleNamespace(
-            models=SimpleNamespace(generate_content=generate_content)
-        )
+        models=SimpleNamespace(generate_content=generate_content)
     )
     translator.logger = FakeLogger()
+    translator.safety_settings = [
+        {"category": category, "threshold": "BLOCK_NONE"}
+        for category in (
+            "HARM_CATEGORY_HARASSMENT",
+            "HARM_CATEGORY_HATE_SPEECH",
+            "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            "HARM_CATEGORY_DANGEROUS_CONTENT",
+        )
+    ]
     return translator
 
 
-def test_translator_falls_back_when_configured_model_is_unavailable(monkeypatch):
-    model = SimpleNamespace(
-        name="models/gemini-2.0-flash",
-        supported_actions=None,
-        output_token_limit=8192,
-    )
-    client = SimpleNamespace(
-        models=SimpleNamespace(list=lambda: [model])
-    )
+def test_translator_uses_model_from_environment(monkeypatch):
+    client = SimpleNamespace()
+    config_keys = []
 
     def create_client(**kwargs):
         assert kwargs["http_options"]["retry_options"] == {"attempts": 1}
-        assert isinstance(
-            kwargs["http_options"]["async_client_args"]["transport"],
-            httpx.AsyncHTTPTransport,
-        )
+        assert kwargs["http_options"]["timeout"] == 2500
         return client
 
-    monkeypatch.setattr(gemini, "GEMINI_MODEL", "missing-model")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-flash-lite-latest")
     monkeypatch.setattr(gemini, "GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(gemini.genai, "Client", create_client)
     monkeypatch.setattr(
         gemini.CommonGPTTranslator,
         "__init__",
-        lambda self, config_key: setattr(self, "logger", FakeLogger()),
+        lambda self, config_key: (
+            config_keys.append(config_key),
+            setattr(self, "logger", FakeLogger()),
+        ),
     )
 
     translator = gemini.GeminiTranslator()
 
-    assert translator.model == "gemini-2.0-flash"
+    assert translator.model == "gemini-flash-lite-latest"
+    assert config_keys == ["gemini.gemini-flash-lite-latest"]
 
 
 @pytest.mark.asyncio
@@ -127,48 +129,65 @@ async def test_google_adapter_uses_googletrans_client(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_generate_content_retries_rate_limit_at_most_twice():
-    attempts = 0
+async def test_generate_content_tries_fast_models_once_each(monkeypatch):
+    models = []
     response = object()
 
-    async def generate_content(**kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts <= 2:
-            raise genai.errors.APIError(429, {"message": "rate limited"})
+    def generate_content(**kwargs):
+        models.append(kwargs["model"])
+        assert kwargs["contents"] == "prompt"
+        assert kwargs["config"].temperature == 0.3
+        if len(models) == 1:
+            raise genai.errors.APIError(503, {"message": "unavailable"})
         return response
 
     translator = make_translator(generate_content)
+    translator.model = "stale-model"
 
-    assert await translator._generate_content(model="test-model") is response
-    assert attempts == 3
+    result = await translator._generate_content("prompt")
+
+    assert result is response
+    assert models == gemini._GEMINI_FAST_MODELS
 
 
 @pytest.mark.asyncio
-async def test_generate_content_timeout_cancels_call(monkeypatch):
-    cancelled = asyncio.Event()
+async def test_generate_content_timeout_returns_without_waiting_for_worker(monkeypatch):
+    started = []
+    release = threading.Event()
+    finished = []
+    both_started = threading.Event()
+    both_finished = threading.Event()
 
-    async def generate_content(**kwargs):
+    def generate_content(**kwargs):
+        started.append(kwargs["model"])
+        if len(started) == len(gemini._GEMINI_FAST_MODELS):
+            both_started.set()
         try:
-            await asyncio.Event().wait()
+            release.wait()
         finally:
-            cancelled.set()
+            finished.append(kwargs["model"])
+            if len(finished) == len(gemini._GEMINI_FAST_MODELS):
+                both_finished.set()
 
     monkeypatch.setattr(gemini, "_GEMINI_REQUEST_TIMEOUT", 0.01)
     translator = make_translator(generate_content)
 
     with pytest.raises(asyncio.TimeoutError):
-        await translator._generate_content(model="test-model")
+        await translator._generate_content("prompt")
 
-    assert cancelled.is_set()
+    assert await asyncio.to_thread(both_started.wait, 1)
+    assert started == gemini._GEMINI_FAST_MODELS
+    release.set()
+    assert await asyncio.to_thread(both_finished.wait, 1)
+    assert finished == gemini._GEMINI_FAST_MODELS
 
 
 @pytest.mark.asyncio
 async def test_generate_content_surfaces_non_rate_limit_failure():
-    async def generate_content(**kwargs):
+    def generate_content(**kwargs):
         raise ConnectionError("connection failed")
 
     translator = make_translator(generate_content)
 
     with pytest.raises(gemini._GeminiRequestError, match="connection failed"):
-        await translator._generate_content(model="test-model")
+        await translator._generate_content("prompt")

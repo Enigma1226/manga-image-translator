@@ -1368,6 +1368,15 @@ class MangaTranslator:
         return image
 
     async def _run_text_rendering(self, config: Config, ctx: Context):
+        for region in ctx.text_regions or []:
+            if region.translation:
+                region.translation = re.sub(
+                    r'^\s*(<\|?\d+\|?>\s*)?(translated|terjemahan|translation)\s*:\s*',
+                    '',
+                    region.translation,
+                    flags=re.IGNORECASE,
+                ).strip()
+
         current_time = time.time()
         self._model_usage_timestamps[("rendering", config.render.renderer)] = current_time
         if config.render.renderer == Renderer.none:
