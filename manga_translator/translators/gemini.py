@@ -1,12 +1,15 @@
 import re
+import inspect
 from google import genai
 from google.genai import types
+import httpx
 
 import asyncio
 from typing import List
-from .common import MissingAPIKeyException, InvalidServerResponse
+from .common import MissingAPIKeyException, InvalidServerResponse, VALID_LANGUAGES
 from .keys import GEMINI_API_KEY, GEMINI_MODEL
 from .common_gpt import CommonGPTTranslator, _CommonGPTTranslator_JSON
+from .google import GoogleTranslator
 
 
 # Text Formatting:
@@ -16,13 +19,22 @@ from colorama import init as initColorama
 BOLD='\033[1m' # Bold text
 NRML='\033[0m' # Revert to Normal formatting
 
+_GEMINI_FALLBACK_MODEL = 'gemini-2.0-flash'
+_GEMINI_REQUEST_TIMEOUT = 90.0
+_GEMINI_RATE_LIMIT_RETRIES = 2
+
+
+class _GeminiRequestError(Exception):
+    pass
+
+
 class GeminiTranslator(CommonGPTTranslator):
     _INVALID_REPEAT_COUNT = 0  # 现在这个参数没意义了
     _MAX_REQUESTS_PER_MINUTE = 9999  # 无RPM限制
-    _TIMEOUT = 40  # 在重试之前等待服务器响应的时间（秒）
-    _RETRY_ATTEMPTS = 3  # 在放弃之前重试错误请求的次数
-    _TIMEOUT_RETRY_ATTEMPTS = 3  # 在放弃之前重试超时请求的次数
-    _RATELIMIT_RETRY_ATTEMPTS = 3  # 在放弃之前重试速率限制请求的次数
+    _TIMEOUT = _GEMINI_REQUEST_TIMEOUT
+    _RETRY_ATTEMPTS = _GEMINI_RATE_LIMIT_RETRIES
+    _TIMEOUT_RETRY_ATTEMPTS = 0
+    _RATELIMIT_RETRY_ATTEMPTS = _GEMINI_RATE_LIMIT_RETRIES
 
     # 最大令牌数量，用于控制处理的文本长度
     # Maximum token count for controlling the length of text processed
@@ -88,6 +100,7 @@ class GeminiTranslator(CommonGPTTranslator):
     def __init__(self):
         # ConfigGPT 的初始化
         # ConfigGPT initialization 
+        self.model = GEMINI_MODEL
         _CONFIG_KEY = 'gemini.' + GEMINI_MODEL
         CommonGPTTranslator.__init__(self, config_key=_CONFIG_KEY)
 
@@ -109,7 +122,15 @@ class GeminiTranslator(CommonGPTTranslator):
                         'before using the Gemini translator.'
                     )
 
-        self.client = genai.Client(api_key=GEMINI_API_KEY)
+        self.client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options={
+                'retry_options': {'attempts': 1},
+                'async_client_args': {
+                    'transport': httpx.AsyncHTTPTransport(local_address='0.0.0.0'),
+                },
+            },
+        )
 
         try:
             model_list=list(self.client.models.list())
@@ -130,16 +151,24 @@ class GeminiTranslator(CommonGPTTranslator):
             Validate `GEMINI_MODEL` specification and determine supported capabilities.
         '''
         model_names = [aModel.name.lstrip('models/') for aModel in model_list]
-        if  f"{GEMINI_MODEL}" not in model_names:
-            self.logger.error(f"Model: '{GEMINI_MODEL}' was not found in the model list.\n" +
-                                "Please ensure you set the key: GEMINI_MODEL to one of the following values:"
-                            )
-            self.logger.error('\n'.join(mName for mName in model_names))
-
-            raise
+        if self.model not in model_names:
+            if _GEMINI_FALLBACK_MODEL not in model_names:
+                self.logger.error(
+                    f"Model '{self.model}' and fallback model "
+                    f"'{_GEMINI_FALLBACK_MODEL}' were not found in the model list."
+                )
+                raise InvalidServerResponse(
+                    f"Neither Gemini model '{self.model}' nor fallback model "
+                    f"'{_GEMINI_FALLBACK_MODEL}' is available."
+                )
+            self.logger.warning(
+                f"Model '{self.model}' was not found; falling back to "
+                f"'{_GEMINI_FALLBACK_MODEL}'."
+            )
+            self.model = _GEMINI_FALLBACK_MODEL
         
         # Use index of model name to get full model info
-        model_info = model_list[model_names.index(GEMINI_MODEL)]
+        model_info = model_list[model_names.index(self.model)]
         
 
         
@@ -151,16 +180,16 @@ class GeminiTranslator(CommonGPTTranslator):
             # List of models that support content caching:
             canCacheModels=[m.name.lstrip('models/')
                             for m in model_list
-                                if 'createCachedContent' in m.supported_actions
+                                if 'createCachedContent' in (m.supported_actions or [])
                         ]
             
             # If the model supports Context Caching: Enable
             # Else: Inform the user, list supported models
-            if 'createCachedContent' in model_info.supported_actions:
+            if 'createCachedContent' in (model_info.supported_actions or []):
                 return True
             else:
                 MSG= "ALERT:\n" + \
-                    f"Model '{GEMINI_MODEL}' does not support Context Caching.\n" + \
+                    f"Model '{self.model}' does not support Context Caching.\n" + \
                     "Context Caching allows you reduce token usage by storing " + \
                     "and reusing `System Prompt` and `Chat Samples`, " + \
                     "rather than re-sending it each time.\n\n" + \
@@ -267,7 +296,7 @@ class GeminiTranslator(CommonGPTTranslator):
     def count_tokens(self, text: str) -> int:
         # Uses the synchronous call (`client`) instead of asynchronous (`client.aio`)
         #   for compatibility with `common_gpt` 's `assemble_prompt`
-        return self.client.models.count_tokens(model=GEMINI_MODEL, contents=text).total_tokens
+        return self.client.models.count_tokens(model=self.model, contents=text).total_tokens
     
     def _createContext(self, to_lang: str): 
         chatSamples=None
@@ -287,7 +316,7 @@ class GeminiTranslator(CommonGPTTranslator):
             self.cachedVals['Sample (Cached): User'] = lang_chat_samples[0]
             self.cachedVals['Sample (Cached): Model'] = lang_chat_samples[1]
 
-        self.templateCache = self.client.caches.create(model=GEMINI_MODEL,
+        self.templateCache = self.client.caches.create(model=self.model,
                                                         config=types.CreateCachedContentConfig(
                                                             contents=chatSamples,
                                                             system_instruction=sysTemplate,
@@ -371,14 +400,8 @@ class GeminiTranslator(CommonGPTTranslator):
                     self.logger.debug(f'Completed translations: {[t if t else queries[i] for i, t in enumerate(translations)]}')        
                     return True  # Successfully translated this batch  
                     
-                except genai.errors.APIError:  
-                    server_error_attempt += 1
-                    if server_error_attempt >= self._RETRY_ATTEMPTS:
-                        self.logger.error(
-                            'Gemini encountered a server error, possibly due to high server load. Use a different translator or try again later.')
-                        raise
-                    self.logger.warning(f'Restarting request due to a server error. Attempt: {server_error_attempt}')
-                    await asyncio.sleep(1)
+                except (asyncio.TimeoutError, genai.errors.APIError, _GeminiRequestError):
+                    raise
                 except Exception as e:  
                     self.logger.error(f'Error during translation attempt: {e}')  
                     if attempt == RETRY_ATTEMPTS - 1:  
@@ -411,7 +434,39 @@ class GeminiTranslator(CommonGPTTranslator):
         # Begin translation process  
         prompt_queries = queries  
         prompt_query_indices = list(range(len(queries)))  
-        await translate_batch(prompt_queries, prompt_query_indices)  
+        try:
+            await translate_batch(prompt_queries, prompt_query_indices)
+        except (asyncio.TimeoutError, genai.errors.APIError, _GeminiRequestError) as error:
+            self.logger.warning(
+                f'Gemini request failed ({type(error).__name__}: {error!r}); '
+                f'falling back to Google Translate. Timeout limit: '
+                f'{_GEMINI_REQUEST_TIMEOUT:.1f}s.'
+            )
+            fallback = GoogleTranslator()
+            fallback_from_lang = next(
+                (code for code, name in VALID_LANGUAGES.items() if name == from_lang),
+                from_lang,
+            )
+            fallback_to_lang = next(
+                (code for code, name in VALID_LANGUAGES.items() if name == to_lang),
+                to_lang,
+            )
+            try:
+                return await fallback.translate(
+                    fallback_from_lang,
+                    fallback_to_lang,
+                    queries,
+                )
+            finally:
+                fallback_client = getattr(fallback, 'client', None)
+                close_client = getattr(fallback_client, 'aclose', None)
+                if not callable(close_client):
+                    fallback_http_client = getattr(fallback_client, 'client', None)
+                    close_client = getattr(fallback_http_client, 'aclose', None)
+                if callable(close_client):
+                    close_result = close_client()
+                    if inspect.isawaitable(close_result):
+                        await close_result
 
         self.logger.debug(translations)  
         if self.token_count_last:  
@@ -422,6 +477,41 @@ class GeminiTranslator(CommonGPTTranslator):
         return '\n---\n'.join(f"\n{BOLD}{aKey}{NRML}:\n{aVal}" 
                                 for aKey, aVal in vals.items()
                             )
+
+    async def _generate_content(self, **kwargs):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _GEMINI_REQUEST_TIMEOUT
+
+        for attempt in range(_GEMINI_RATE_LIMIT_RETRIES + 1):
+            timeout = deadline - loop.time()
+            if timeout <= 0:
+                raise asyncio.TimeoutError(
+                    f'Gemini request exceeded {_GEMINI_REQUEST_TIMEOUT} seconds.'
+                )
+
+            try:
+                return await asyncio.wait_for(
+                    self.client.aio.models.generate_content(**kwargs),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                self.logger.error(
+                    f'Gemini request timed out after {_GEMINI_REQUEST_TIMEOUT} seconds.'
+                )
+                raise
+            except genai.errors.APIError as error:
+                if error.code != 429 or attempt >= _GEMINI_RATE_LIMIT_RETRIES:
+                    self.logger.error(f'Gemini request failed: {error}')
+                    raise
+                self.logger.warning(
+                    f'Gemini rate limit received; retrying '
+                    f'({attempt + 1}/{_GEMINI_RATE_LIMIT_RETRIES}).'
+                )
+            except Exception as error:
+                self.logger.error(f'Gemini request failed: {error}')
+                raise _GeminiRequestError(
+                    f'Gemini generate_content failed: {error}'
+                ) from error
 
     async def _request_translation(self, to_lang: str, prompt: str) -> str:
         config_kwargs = {
@@ -463,13 +553,11 @@ class GeminiTranslator(CommonGPTTranslator):
                             '\n------------'
                         )
 
-        response = await self.client.aio.models.generate_content(
-                                                model=GEMINI_MODEL,
-                                                contents=messages,
-                                                config=types.GenerateContentConfig(
-                                                            **config_kwargs
-                                                        )
-                                            )
+        response = await self._generate_content(
+            model=self.model,
+            contents=messages,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
 
         try:
             if not hasattr(response, 'usage_metadata'):
@@ -519,7 +607,7 @@ class _GeminiTranslator_json (_CommonGPTTranslator_JSON):
             self.cachedVals['Sample (Cached): User'] = self.ppJSON(lang_JSON_samples[0].model_dump_json())
             self.cachedVals['Sample (Cached): Model'] = self.ppJSON(lang_JSON_samples[1].model_dump_json())
 
-        self.templateCache = self.translator.client.caches.create(model=GEMINI_MODEL,
+        self.templateCache = self.translator.client.caches.create(model=self.translator.model,
                                                                     config=types.CreateCachedContentConfig(
                                                                         contents=JSON_Samples,
                                                                         system_instruction=sysTemplate,
@@ -567,12 +655,11 @@ class _GeminiTranslator_json (_CommonGPTTranslator_JSON):
                             '\n------------'
                         )
         
-        response = await self.translator.client.aio.models.generate_content(model=GEMINI_MODEL,
-                                                                            contents=messages,
-                                                                            config=types.GenerateContentConfig(
-                                                                                **config_kwargs
-                                                                            )
-                                                                        )
+        response = await self.translator._generate_content(
+            model=self.translator.model,
+            contents=messages,
+            config=types.GenerateContentConfig(**config_kwargs),
+        )
 
         try:
             if not hasattr(response, 'usage_metadata'):

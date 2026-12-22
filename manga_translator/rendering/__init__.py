@@ -5,12 +5,12 @@ from typing import List
 from tqdm import tqdm
 
 from . import text_render
+from .text_render import halo_color
 from .text_render_eng import render_textblock_list_eng
 from .text_render_pillow_eng import render_textblock_list_eng as render_textblock_list_eng_pillow
 from ..utils import (
     BASE_PATH,
     TextBlock,
-    color_difference,
     get_logger,
 )
 
@@ -25,13 +25,6 @@ def parse_font_paths(path: str, default: List[str] = None) -> List[str]:
     else:
         parsed = default or []
     return parsed
-
-def fg_bg_compare(fg, bg):
-    fg_avg = np.mean(fg)
-    if color_difference(fg, bg) < 40:
-        bg = (255, 255, 255) if fg_avg <= 127 else (0, 0, 0)
-    return fg, bg
-
 
 def _clear_width(strip, pad):
     """Measure the distance to the first non-background pixel on each scanline."""
@@ -153,7 +146,7 @@ def render(img, region: TextBlock, dst_points, hyphenate, line_spacing, disable_
            font_size=None, render_mask=None):
     fg, bg = region.get_font_colors()
     if region.adjust_bg_color:
-        fg, bg = fg_bg_compare(fg, bg)
+        bg = halo_color(fg, bg)
     if disable_font_border:
         bg = None
     text = region.get_translation_for_rendering()

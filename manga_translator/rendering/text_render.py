@@ -153,20 +153,46 @@ def _put_vertical(font_size, char, pen, canvas):
 
 
 def add_color(bw_char_map, color, stroke_char_map, stroke_color):
-    """Compose antialiased ink over an optional stroke and return straight RGBA."""
+    """Compose crisp ink over an optional soft halo and return straight RGBA."""
     rgba = np.empty((*bw_char_map.shape, 4), np.uint8)
     if stroke_color is None:
         rgba[:, :, :3] = color
         rgba[:, :, 3] = bw_char_map
         return rgba
+
     ink = bw_char_map.astype(np.float32) / 255
-    stroke = (1 - ink) * (stroke_char_map.astype(np.float32) / 255)
-    alpha = ink + stroke
+    border = stroke_char_map.astype(np.float32) / 255
+    glyph_mask = np.ascontiguousarray(ink > 0, dtype=np.uint8)
+    contours, _ = cv2.findContours(glyph_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    exterior = np.zeros_like(glyph_mask)
+    cv2.drawContours(exterior, contours, -1, 1, thickness=cv2.FILLED)
+    halo = cv2.GaussianBlur(np.maximum(border - exterior, 0), (0, 0), sigmaX=0.7) * 0.55
+    halo *= 1 - ink
+    alpha = ink + halo
     ratio = np.divide(ink, alpha, out=np.zeros_like(ink), where=alpha > 0)
     for channel in range(3):
         rgba[:, :, channel] = np.rint(ratio * color[channel] + (1 - ratio) * stroke_color[channel])
     rgba[:, :, 3] = np.rint(alpha * 255)
     return rgba
+
+
+def _relative_luminance(color):
+    channels = np.asarray(color, dtype=np.float32) / 255
+    linear = np.where(
+        channels <= 0.04045,
+        channels / 12.92,
+        ((channels + 0.055) / 1.055) ** 2.4,
+    )
+    return float(np.dot(linear, (0.2126, 0.7152, 0.0722)))
+
+
+def halo_color(fg, bg):
+    fg_luminance = _relative_luminance(fg)
+    bg_luminance = _relative_luminance(bg)
+    contrast = (max(fg_luminance, bg_luminance) + 0.05) / (min(fg_luminance, bg_luminance) + 0.05)
+    if contrast >= 4.5:
+        return None
+    return (255, 255, 255) if bg_luminance < 0.5 else (0, 0, 0)
 
 
 def _color_crop(ink, fg, border, bg):
@@ -184,7 +210,7 @@ def _line_step(size, vertical, spacing):
 
 
 def _stroke_size(size, bg):
-    return max(1, round(size * 0.06)) if bg is not None else 0
+    return min(3, max(1, round(size * 0.025))) if bg is not None else 0
 
 
 def _offset(space, alignment):

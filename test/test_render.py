@@ -136,6 +136,27 @@ def test_borderless_antialiasing_preserves_coverage():
     np.testing.assert_array_equal(box[:, :, 3], coverage)
 
 
+def test_soft_white_halo_preserves_solid_ink_and_glyph_counters():
+    ink = np.zeros((31, 31), np.uint8)
+    cv2.circle(ink, (15, 15), 9, 255, thickness=-1)
+    cv2.circle(ink, (15, 15), 4, 0, thickness=-1)
+    border = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+
+    box = text_render.add_color(ink, (0, 0, 0), border, (255, 255, 255))
+
+    assert box[15, 10, :3].tolist() == [0, 0, 0]
+    assert box[15, 10, 3] == 255
+    assert box[15, 15, 3] == 0
+    assert 0 < box[15, 5, 3] < 255
+
+
+def test_halo_color_is_selected_for_low_contrast_text():
+    assert text_render.halo_color((0, 0, 0), (30, 30, 30)) == (255, 255, 255)
+    assert text_render.halo_color((0, 0, 0), (100, 100, 100)) == (255, 255, 255)
+    assert text_render.halo_color((0, 0, 0), (255, 255, 255)) is None
+    assert text_render.halo_color((255, 255, 255), (230, 230, 230)) == (0, 0, 0)
+
+
 @pytest.mark.asyncio
 async def test_borderless_render_draws_ink():
     img = np.full((100, 220, 3), 255, dtype=np.uint8)

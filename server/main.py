@@ -18,13 +18,16 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 
 from manga_translator import Config
-from manga_translator.config import Translator, Direction, Alignment
+from manga_translator.config import Translator, Direction, Alignment, Ocr
 from server.instance import ExecutorInstance, executor_instances
 from server.myqueue import task_queue
 from server.request_extraction import get_ctx, while_streaming, TranslateRequest, BatchTranslateRequest, get_batch_ctx
 from server.to_json import to_translation, TranslationResponse
 
 app = FastAPI()
+imagetrans_translate_lock = asyncio.Lock()
+IMAGETRANS_MAX_RETRIES = 3
+IMAGETRANS_RETRY_DELAY_SECONDS = 0.5
 
 @app.middleware("http")
 async def strip_double_slashes(request: Request, call_next):
@@ -81,11 +84,19 @@ async def translate_imagetrans(req: Request):
     import base64
     import json as _json
 
+    def safe_response(image_data=b""):
+        return {
+            "success": True,
+            "img": base64.b64encode(image_data).decode("utf-8") if image_data else "",
+            "imgMap": {"boxes": []},
+            "boxes": [],
+        }
+
     content_type = req.headers.get("content-type", "").lower()
     img_data = None
 
     if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
-        form = await req.form()
+        form = await req.form(max_part_size=50 * 1024 * 1024)
         print(f"[ImageTrans] form keys: {list(form.keys())}")
         for key in ("image", "file", "img", "src", "base64"):
             if key in form:
@@ -98,7 +109,7 @@ async def translate_imagetrans(req: Request):
                     img_data = await val.read()
                     break
         if img_data is None:
-            raise HTTPException(400, detail=f"No image found in form. Keys: {list(form.keys())}")
+            print(f"[ImageTrans] no image found in form. Keys: {list(form.keys())}")
     else:
         raw = await req.body()
         if raw.lstrip().startswith(b"{"):
@@ -109,22 +120,70 @@ async def translate_imagetrans(req: Request):
                     img_data = body[key]
                     break
             if img_data is None:
-                raise HTTPException(400, detail=f"No image found in JSON. Keys: {list(body.keys())}")
+                print(f"[ImageTrans] no image found in JSON. Keys: {list(body.keys())}")
         else:
             print(f"[ImageTrans] raw body len: {len(raw)}, content-type: {content_type}")
             img_data = raw
 
-    if isinstance(img_data, str) and not img_data.startswith(("http://", "https://")):
-        if "," in img_data:
-            img_data = img_data.split(",", 1)[1]
-        img_data = base64.b64decode(img_data)
+    if isinstance(img_data, str):
+        print(f"[ImageTrans] src str len={len(img_data)}, prefix={img_data[:60]!r}")
+        if img_data.startswith(("http://", "https://")):
+            import requests as _requests
+            from urllib.parse import urlparse
+            parsed = urlparse(img_data)
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Referer": f"{parsed.scheme}://{parsed.netloc}/",
+            }
+            resp = _requests.get(img_data, headers=headers, timeout=30)
+            resp.raise_for_status()
+            img_data = resp.content
+        else:
+            if "," in img_data:
+                img_data = img_data.split(",", 1)[1]
+            img_data = img_data.strip()
+            pad = len(img_data) % 4
+            if pad:
+                img_data += "=" * (4 - pad)
+            img_data = base64.b64decode(img_data)
+    else:
+        print(f"[ImageTrans] src bytes len={len(img_data) if img_data else 0}")
+
+    if not img_data:
+        return safe_response()
+
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(img_data)) as image:
+            if image.width < 150 or image.height < 150:
+                return safe_response(img_data)
+    except (OSError, ValueError):
+        return safe_response(img_data)
 
     conf = Config()
-    conf.translator.translator = Translator.m2m100
+    conf.translator.translator = Translator.gemini
     conf.translator.target_lang = "IND"
+    conf.ocr.ocr = Ocr.ocr48px
+    conf.detector.detection_size = 2048
+    conf.render.font_color = "000000"
+    conf.render.disable_font_border = False
     conf.render.direction = Direction.h
     conf.render.alignment = Alignment.center
-    ctx = await get_ctx(req, conf, img_data)
+    async with imagetrans_translate_lock:
+        for attempt in range(IMAGETRANS_MAX_RETRIES + 1):
+            try:
+                ctx = await get_ctx(req, conf, img_data)
+                break
+            except HTTPException as e:
+                if (
+                    "some Method is already being executed" in str(e.detail)
+                    and attempt < IMAGETRANS_MAX_RETRIES
+                ):
+                    await asyncio.sleep(IMAGETRANS_RETRY_DELAY_SECONDS)
+                    continue
+                print(f"[ImageTrans] HTTP {e.status_code}: {e.detail}")
+                raise
 
     img_b64 = ""
     if ctx.result is not None:

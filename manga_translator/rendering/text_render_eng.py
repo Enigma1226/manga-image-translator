@@ -3,7 +3,7 @@ import numpy as np
 from PIL import Image
 from typing import List, Tuple
 
-from .text_render import get_char_glyph, put_char_horizontal, add_color
+from .text_render import get_char_glyph, put_char_horizontal, add_color, halo_color
 from .ballon_extractor import extract_ballon_region
 from ..utils import TextBlock, rect_distance
 
@@ -340,7 +340,7 @@ def render_textblock_list_eng(
     stroke_color = (255, 255, 255),
     delimiter: str = ' ',
     line_spacing: int = 0.01,
-    stroke_width: float = 0.1,
+    stroke_width: float = 0.03,
     size_tol: float = 1.0,
     ballonarea_thresh: float = 2,
     downscale_constraint: float = 0.7,
@@ -357,7 +357,7 @@ def render_textblock_list_eng(
 
     def calculate_font_values(font_size: int, words: List[str]):
         font_size = int(font_size)
-        sw = 0 if disable_font_border else int(font_size * stroke_width)
+        sw = 0 if disable_font_border else max(1, int(font_size * stroke_width))
         line_height = int(font_size * 0.8)
         delimiter_glyph = get_char_glyph(delimiter, font_size, 0)
         delimiter_len = delimiter_glyph.advance.x >> 6
@@ -503,6 +503,7 @@ def render_textblock_list_eng(
             line.pos_y -= canvas_y1
 
         region_font_color, region_stroke_color = region.get_font_colors()
+        region_stroke_color = halo_color(region_font_color, region_stroke_color)
 
         textlines_image = render_lines(textlines, canvas_h, canvas_w, font_size, sw, line_spacing, region_font_color, region_stroke_color)
         rel_cx = ((canvas_x1 + canvas_x2) / 2 - rx) / resize_ratio
